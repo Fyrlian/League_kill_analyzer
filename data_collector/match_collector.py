@@ -4,13 +4,16 @@ import json
 import os
 from dotenv import load_dotenv
 
+
 load_dotenv()
 
 API_KEY = os.getenv("RIOT_API_KEY")
 HEADERS = {"X-Riot-Token": API_KEY}
 
+print(API_KEY)
+
 REGION = "euw1"
-REGONAL_ROUTING = "europe"
+REGIONAL_ROUTING = "europe"
 
 SLEEP_TIME = 1.5 #since riot's api is limited if not in production to20 per second and 100 every 2 mins
                  # 1st lim = 1/20 = 0.05 sec
@@ -20,6 +23,10 @@ SLEEP_TIME = 1.5 #since riot's api is limited if not in production to20 per seco
 def get_players_master():
     url = f"https://{REGION}.api.riotgames.com/lol/league/v4/masterleagues/by-queue/RANKED_SOLO_5x5"
     request = requests.get(url,headers=HEADERS)
+    
+    if request.status_code!=200:
+        raise Exception(request.status_code)
+    
     return request.json()["entries"]
 
 #gets the last 20 games of a master player by puuid
