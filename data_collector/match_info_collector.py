@@ -1,52 +1,91 @@
-import requests
-import time
-import json
-import os
-from dotenv import load_dotenv
+"""Download and resume match summaries and timelines."""
+import argparse
+import logging
+from datetime import datetime, timezone
+from pathlib import Path
 
-os.makedirs("raw_matches",exist_ok=True)
+if __package__ in (None, ""):
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-load_dotenv()
+from data_collector.common import (
+    DATA, MATCH_ID, QUEUE, ROOT, RiotError, cached_payload, configured_client,
+    read_json, valid_payload, write_json,
+)
 
-API_KEY = os.getenv("RIOT_API_KEY")
-HEADERS = {"X-Riot-Token": API_KEY}
 
-print(API_KEY)
+def download(client, routing, match_id, path, timeline=False):
+    cached = cached_payload(path, match_id, timeline)
+    if cached is not None:
+        return cached
+    suffix = "/timeline" if timeline else ""
+    data = client.get(routing, f"/lol/match/v5/matches/{match_id}{suffix}")
+    if not valid_payload(data, match_id, timeline):
+        raise ValueError("Respuesta de partida/timeline inválida")
+    write_json(path, data)
+    return data
 
-REGION = "euw1"
-REGIONAL_ROUTING = "europe"
 
-SLEEP_TIME = 1.5 #since riot's api is limited if not in production to20 per second and 100 every 2 mins
-                 # 1st lim = 1/20 = 0.05 sec
-                 # 2nd lim = 120/100 = 1.2 sec . with 1.5 both limites are respected
-                 
-#gets the master league for given queue
-def get_match_info(matchId):
-    url = f"https://{REGIONAL_ROUTING}.api.riotgames.com/lol/match/v5/matches/{matchId}"
-    request = requests.get(url,headers=HEADERS)
-    
-    if request.status_code!=200:
-        raise Exception(request.status_code)
-    
-    return request.json()
-
-#saves the information of the game in the file
-def save_match(match_id,data):
-    with open(f"raw_matches/{match_id}.json", "w") as f:
-        json.dump(data,f)
-
-# main thread to collect the data
 def main():
-    time.sleep(SLEEP_TIME) # to make the call every x seconds
-    
-    #opens matches.txt to obtain every match JSON
-    with open("matches.txt","r") as f:
-        matches = f.read().splitlines()
-    
-    for match_id in matches:
-        data = get_match_info(match_id)
-        save_match(match_id,data)
-        
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--data-dir", type=Path, default=DATA)
+    parser.add_argument("--matches-file", type=Path, help="Importar un matches.txt antiguo")
+    parser.add_argument("--limit", type=int, default=100, help="Máximo de partidas pendientes por ejecución")
+    args = parser.parse_args()
+    if args.limit < 1:
+        parser.error("limit debe ser positivo")
+    client, _, routing = configured_client()
+    manifest_path = args.data_dir / "manifest.json"
+    manifest = read_json(manifest_path) if manifest_path.exists() else {}
+    legacy_paths = [args.matches_file] if args.matches_file else [ROOT / "matches.txt", ROOT / "data_collector" / "matches.txt"]
+    for path in legacy_paths:
+        if path.exists():
+            for match_id in path.read_text(encoding="utf-8").splitlines():
+                match_id = match_id.strip()
+                if MATCH_ID.fullmatch(match_id):
+                    manifest.setdefault(match_id, {"routing": routing, "sources": []})
+    if not manifest:
+        raise SystemExit("No hay partidas. Ejecuta primero match_collector.py")
+    write_json(manifest_path, manifest)
+    errors_path = args.data_dir / "download_errors.json"
+    errors = read_json(errors_path) if errors_path.exists() else {}
+    attempted = 0
+    for match_id, record in manifest.items():
+        if not MATCH_ID.fullmatch(match_id):
+            raise ValueError("El manifiesto contiene un ID inválido")
+        summary_path = args.data_dir / "raw_matches" / f"{match_id}.json"
+        timeline_path = args.data_dir / "raw_timelines" / f"{match_id}.json"
+        summary = cached_payload(summary_path, match_id)
+        if summary and (summary["info"]["queueId"] != QUEUE or cached_payload(timeline_path, match_id, True)):
+            if match_id in errors:
+                errors.pop(match_id)
+                write_json(errors_path, errors)
+            continue
+        if attempted >= args.limit:
+            break
+        attempted += 1
+        try:
+            summary = download(client, record.get("routing", routing), match_id, summary_path)
+            if summary["info"]["queueId"] == QUEUE:
+                download(client, record.get("routing", routing), match_id, timeline_path, True)
+            else:
+                logging.info("%s: descartada cola %s", match_id, summary["info"]["queueId"])
+            errors.pop(match_id, None)
+            logging.info("%s: procesada", match_id)
+        except (RiotError, ValueError) as error:
+            errors[match_id] = {"error": str(error), "observed_at": datetime.now(timezone.utc).isoformat()}
+            logging.error("%s: %s", match_id, error)
+            if isinstance(error, RiotError) and error.status in (400, 401, 403):
+                write_json(errors_path, errors)
+                raise
+        write_json(errors_path, errors)
+    if errors:
+        raise SystemExit(f"{len(errors)} partidas con errores registrados en {errors_path}")
+
 
 if __name__ == "__main__":
-    main()
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
+    try:
+        main()
+    except (RiotError, ValueError) as error:
+        raise SystemExit(str(error)) from None
